@@ -52,6 +52,7 @@ const optionalPkgs = ['node-pty'];
 const umdGlobalShims = {
     '../utils/random-http-ua.js': 'shim/random-http-ua-shim.mjs',
     '../utils/marked.min.js': 'shim/marked-shim.mjs',
+    '../libs_drpy/jsonpathplus.min.js': 'shim/jsonpathplus-shim.mjs',
     '../libs_drpy/pako.min.js': 'shim/pako-shim.mjs',
     '../libs_drpy/jsencrypt.js': 'shim/jsencrypt-shim.mjs',
     '../libs_drpy/jinja.js': 'shim/jinja-shim.mjs',
