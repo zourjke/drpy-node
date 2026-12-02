@@ -60,9 +60,15 @@ RUN apk add --no-cache python3 \
     py3-setuptools \
     py3-wheel \
     ffmpeg
-RUN python3 -m venv /app/.venv && \
+# lxml 在 linux/arm64(musl) 没有预编译 wheel，会回退源码编译；
+# 缺 libxml2-dev/libxslt-dev 就是 CI 里那句
+#   "Error: Please make sure the libxml2 and libxslt development packages are installed."
+# 装临时构建依赖，pip 完立刻 del，镜像里只留运行时库
+RUN apk add --no-cache --virtual .pybuild gcc musl-dev libxml2-dev libxslt-dev && \
+    python3 -m venv /app/.venv && \
     . /app/.venv/bin/activate && \
-    pip3 install -r /app/spider/py/base/requirements.txt
+    pip3 install --no-cache-dir -r /app/spider/py/base/requirements.txt && \
+    apk del .pybuild
 
 # Chromium：puppeteer 自带浏览器不在镜像里，不装就报 Could not find Chrome
 # 容器内是 root，不加 --no-sandbox 会被 chrome 直接拒绝启动，用 wrapper 注入
