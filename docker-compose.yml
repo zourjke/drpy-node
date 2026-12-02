@@ -4,23 +4,24 @@ services:
       context: .
       dockerfile: Dockerfile
     image: drpy-node:local
-    # image: ghcr.io/hjdhnx/drpy-node:latest
     container_name: drpyS
     ports:
       - "5757:5757"
     environment:
       - TZ=Asia/Shanghai
     volumes:
+      # 挂载源目录必须是「已存在的真实文件/目录」，否则 docker 会建同名空目录，
+      # 挂到文件上直接 runc 报 not a directory
       - ./drpy-node/config:/app/config
       - ./drpy-node/json:/app/json
       - ./drpy-node/jx:/app/jx
-      - ./drpy-node/plugin:/app/plugin
+      - ./drpy-node/plugins:/app/plugins
       - ./drpy-node/spider:/app/spider
       - ./drpy-node/.plugins.js:/app/.plugins.js
       - ./drpy-node/.env:/app/.env
     restart: always
     healthcheck:
-      test: ["CMD-SHELL", "curl -fsS http://localhost:5757 || exit 1"]
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:5757/ >/dev/null || exit 1"]
       interval: 5s
       timeout: 5s
       retries: 5
