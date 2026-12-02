@@ -2,13 +2,19 @@
 FROM node:22-alpine AS builder
 
 WORKDIR /app
+
+# 构建阶段不下载 Chrome：浏览器运行在 runner 里，builder 的 ~/.cache/puppeteer 不会被 COPY 过去，
+# 下载下来纯浪费时间，且国内网络极易在这里卡死/超时失败
+ENV PUPPETEER_SKIP_DOWNLOAD=true \
+    PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true
+
 COPY . /app
 RUN rm -rf drpy-node-admin drpy-node-bundle drpy-node-mcp drpy2-quickjs && \
     rm -rf examples install soft .nomedia .vercelignore package-bundle.js package.js package.py vercel.json && \
     sed -i 's|const shell = os.platform() === '"'"'win32'"'"' ? '"'"'powershell.exe'"'"' : '"'"'bash'"'"'|const shell = os.platform() === '"'"'win32'"'"' ? '"'"'powershell.exe'"'"' : '"'"'sh'"'"'|' controllers/admin/terminalController.js && \
     cp /app/.plugins.example.js /app/.plugins.js && \
     rm -f /app/.plugins.example.js && \
-    mkdir plugins && \
+    mkdir -p plugins && \
     cp /app/.env.development /app/.env && \
     rm -f /app/.env.development && \
     sed -i 's|^VIRTUAL_ENV[[:space:]]*=[[:space:]]*$|VIRTUAL_ENV=/app/.venv|' /app/.env && \
@@ -29,8 +35,8 @@ WORKDIR /app
 COPY --from=builder /tmp/drpys/. /app
 ENV TZ=Asia/Shanghai
 
-# 安装nodejs
-RUN apk add --no-cache nodejs
+# 安装nodejs + curl（compose 的 healthcheck 依赖 curl，镜像里没有就会永久 unhealthy）
+RUN apk add --no-cache nodejs curl
 
 # 安装php8
 RUN apk add --no-cache \
@@ -58,5 +64,18 @@ RUN python3 -m venv /app/.venv && \
     . /app/.venv/bin/activate && \
     pip3 install -r /app/spider/py/base/requirements.txt
 
+# Chromium：puppeteer 自带浏览器不在镜像里，不装就报 Could not find Chrome
+# 容器内是 root，不加 --no-sandbox 会被 chrome 直接拒绝启动，用 wrapper 注入
+RUN apk add --no-cache chromium nss freetype harfbuzz ca-certificates ttf-freefont \
+    && printf '#!/bin/sh\nexec /usr/lib/chromium/chrome --no-sandbox --disable-dev-shm-usage --disable-gpu "$@"\n' \
+       > /usr/local/bin/chromium-nosandbox \
+    && chmod +x /usr/local/bin/chromium-nosandbox
+ENV PUPPETEER_EXECUTABLE_PATH=/usr/local/bin/chromium-nosandbox \
+    CHROME_PATH=/usr/local/bin/chromium-nosandbox \
+    PUPPETEER_SKIP_DOWNLOAD=true
+
 EXPOSE 5757
+# 镜像自带健康检查：CI 冒烟与 docker run 都能直接判活
+HEALTHCHECK --interval=30s --timeout=5s --start-period=25s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:5757/ >/dev/null || exit 1
 CMD ["node", "index.js"]
