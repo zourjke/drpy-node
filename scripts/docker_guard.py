@@ -91,7 +91,13 @@ def check_dockerfile(root):
     else:
         add("FAIL", "Dockerfile", "未创建 plugins/ 目录（代码读的是复数）")
 
-    # 8. .env 里的 venv 与终端开关必须被补回
+    # 8. arm64 没有 lxml wheel，必须带编译依赖
+    if "libxml2-dev" in runner and "libxslt-dev" in runner:
+        add("PASS", "Dockerfile", "lxml 源码编译依赖（libxml2-dev/libxslt-dev）已装")
+    else:
+        add("FAIL", "Dockerfile", "缺 libxml2-dev/libxslt-dev，linux/arm64 会在 pip 阶段构建 lxml 失败")
+
+    # 9. .env 里的 venv 与终端开关必须被补回
     if re.search(r"VIRTUAL_ENV=/?app/\.venv|VIRTUAL_ENV=/app/\.venv", df):
         add("PASS", "Dockerfile", ".env 写入 VIRTUAL_ENV=/app/.venv")
     else:
