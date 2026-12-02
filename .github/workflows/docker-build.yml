@@ -1,10 +1,8 @@
 name: docker-build
 
-# 触发：
-# - 影响镜像的路径变更
-# - 打 v* tag 发版
-# - 手动（可选平台组合 / 是否推送）
-# - 每周一 03:00 CST 回归一次，防止 alpine:latest / php83 / chromium 包名漂移把构建打挂
+# 构建策略：
+#   guard → verify(amd64 真机冒烟) → 分架构原生构建(amd64 + arm64) → 合并 manifest → 拉取复测
+# 不用 QEMU 跑 arm64：node:22 在 qemu 下会 SIGILL(exit 132)，这是上一版 CI 挂掉的直接原因。
 on:
   push:
     branches: [main, master]
@@ -28,15 +26,12 @@ on:
       - '.github/workflows/docker-build.yml'
   workflow_dispatch:
     inputs:
-      platforms:
-        description: '构建平台'
-        type: choice
-        default: 'linux/amd64'
-        options:
-          - 'linux/amd64'
-          - 'linux/amd64,linux/arm64'
       push:
         description: '推送到 GHCR'
+        type: boolean
+        default: true
+      arm64:
+        description: '同时构建 arm64'
         type: boolean
         default: true
   schedule:
@@ -51,13 +46,12 @@ env:
   IMAGE: ${{ github.repository }}
 
 jobs:
-  # 1) 静态守卫：历史踩过的坑（缺 curl / 缺 chromium / plugin 复数 / .env 覆盖）直接红，省掉一次 3 分钟构建
+  # 1) 静态守卫：缺 curl / 缺 chromium / lxml 编译依赖 / plugin 复数 / .env 覆盖 → 立刻红
   guard:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Docker 不变量检查
-        run: python3 scripts/docker_guard.py
+      - run: python3 scripts/docker_guard.py
 
   # 2) amd64 构建 + 真机冒烟（HTTP / venv 依赖 / puppeteer / healthcheck）
   verify:
@@ -66,7 +60,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
-
       - name: 构建 amd64 镜像
         uses: docker/build-push-action@v6
         with:
@@ -77,35 +70,42 @@ jobs:
           tags: drpy-node:ci
           cache-from: type=gha,scope=drpy-ci
           cache-to: type=gha,mode=max,scope=drpy-ci
-
       - name: 镜像冒烟测试
         run: sh scripts/docker_smoke.sh drpy-node:ci 15757
 
-  # 3) 构建并推送（PR 不推）
-  publish:
-    needs: verify
-    if: github.event_name != 'pull_request'
+  # 3) 分架构原生构建（各推 -amd64 / -arm64 后缀 tag）
+  plan:
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        run: |
+          if [ "${{ github.event.inputs.arm64 }}" = "false" ]; then
+            echo 'matrix={"include":[{"arch":"amd64","runner":"ubuntu-latest"}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix={"include":[{"arch":"amd64","runner":"ubuntu-latest"},{"arch":"arm64","runner":"ubuntu-24.04-arm"}]}' >> "$GITHUB_OUTPUT"
+          fi
+
+  publish:
+    needs: [verify, plan]
+    if: github.event_name != 'pull_request' && (github.event_name != 'workflow_dispatch' || github.event.inputs.push != 'false')
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
-    outputs:
-      version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
       - id: ver
-        name: 读取版本号
         run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
-
-      - uses: docker/setup-qemu-action@v3
-        with:
-          platforms: arm64
 
       - uses: docker/setup-buildx-action@v3
 
-      - name: 登录 GHCR
-        uses: docker/login-action@v3
+      - uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -115,37 +115,70 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE }}
+          flavor: |
+            suffix=-${{ matrix.arch }},onlatest=true
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=${{ steps.ver.outputs.version }},enable={{is_default_branch}}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,format=short,prefix=sha-
 
-      - name: 构建并推送
-        id: build
+      - name: 构建并推送 ${{ matrix.arch }}
         uses: docker/build-push-action@v6
         with:
           context: .
           file: Dockerfile
-          platforms: ${{ github.event.inputs.platforms || 'linux/amd64' }}
-          push: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.push != 'false' }}
+          platforms: linux/${{ matrix.arch }}
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=drpy-ci
-          cache-to: type=gha,mode=max,scope=drpy-ci
+          cache-from: type=gha,scope=drpy-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=drpy-${{ matrix.arch }}
 
-      - name: 拉取并复测已发布镜像（仅 amd64）
-        if: ${{ (github.event.inputs.platforms || 'linux/amd64') == 'linux/amd64' }}
+  # 4) 合并多架构 manifest 成 latest / 版本号 / sha
+  merge:
+    needs: publish
+    if: needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: ver
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 合并 manifest
         run: |
-          docker pull "${REGISTRY}/${IMAGE}:sha-${GITHUB_SHA::7}" || docker pull "${REGISTRY}/${IMAGE}:latest"
-          sh scripts/docker_smoke.sh "${REGISTRY}/${IMAGE}:sha-${GITHUB_SHA::7}" 15758 \
-            || sh scripts/docker_smoke.sh "${REGISTRY}/${IMAGE}:latest" 15758
+          IMG="${REGISTRY}/${IMAGE}"
+          SRC="${IMG}:latest-amd64"
+          if docker manifest inspect "${IMG}:latest-arm64" >/dev/null 2>&1; then
+            SRC="$SRC ${IMG}:latest-arm64"
+          fi
+          TAGS="-t ${IMG}:latest -t ${IMG}:${{ steps.ver.outputs.version }} -t ${IMG}:sha-${GITHUB_SHA::7}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAGS="$TAGS -t ${IMG}:${GITHUB_REF_NAME#v}"
+          fi
+          set -x
+          docker buildx imagetools create $TAGS $SRC
+
+      - name: 拉取已发布镜像复测（amd64）
+        run: |
+          IMG="${REGISTRY}/${IMAGE}"
+          docker pull "${IMG}:latest"
+          sh scripts/docker_smoke.sh "${IMG}:latest" 15758
 
       - name: 汇总
         run: |
-          echo "### 镜像已发布" >> "$GITHUB_STEP_SUMMARY"
+          echo "### 镜像已发布（multi-arch）" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "${{ steps.meta.outputs.tags }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "digest: ${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "${REGISTRY}/${IMAGE}:latest" >> "$GITHUB_STEP_SUMMARY"
+          echo "${REGISTRY}/${IMAGE}:${{ steps.ver.outputs.version }}" >> "$GITHUB_STEP_SUMMARY"
+          docker manifest inspect "${REGISTRY}/${IMAGE}:latest" | head -20 >> "$GITHUB_STEP_SUMMARY" || true
           echo '```' >> "$GITHUB_STEP_SUMMARY"
